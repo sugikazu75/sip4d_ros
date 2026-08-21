@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<!-- 収集からアップロードまでを回し続ける常時運用。 -->
+<launch>
+  <arg name="task"    default="imu" doc="drone_images | imu" />
+  <arg name="profile" default="imu" doc="プロファイル名または YAML パス" />
+  <arg name="upload_interval_sec" default="3600.0" doc="この間隔でまとめて送る" />
+  <arg name="work_dir"       default="/tmp/sip4d_pipeline" />
+  <arg name="keep_captures"  default="false" doc="送信後も capture を残す" />
+  <arg name="dry_run"        default="false" doc="生成と検証だけ行い送信しない" />
+
+  <arg name="topic"        default="/imu" />
+  <arg name="msg_type"     default="sensor_msgs/Imu" />
+  <arg name="window_sec"   default="60.0" />
+  <arg name="interval_sec" default="0.05" />
+
+  <node pkg="sip4d_ros" type="sip4d_pipeline.py" name="sip4d_pipeline" output="screen">
+    <param name="task"    value="$(arg task)" />
+    <param name="profile" value="$(arg profile)" />
+    <param name="upload_interval_sec" value="$(arg upload_interval_sec)" />
+    <param name="work_dir"      value="$(arg work_dir)" />
+    <param name="keep_captures" value="$(arg keep_captures)" />
+    <param name="dry_run"       value="$(arg dry_run)" />
+    <param name="topic"        value="$(arg topic)" />
+    <param name="msg_type"     value="$(arg msg_type)" />
+    <param name="window_sec"   value="$(arg window_sec)" />
+    <param name="interval_sec" value="$(arg interval_sec)" />
+  </node>
+</launch>

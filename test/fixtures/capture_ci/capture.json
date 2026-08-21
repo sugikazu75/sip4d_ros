@@ -1,0 +1,9 @@
+{
+  "task": "ci_test",
+  "record_num": 1,
+  "started": 1755780060.0,
+  "ended": 1755780060.0,
+  "source": {
+    "note": "CI 疎通確認用の固定 fixture。実観測ではない。"
+  }
+}

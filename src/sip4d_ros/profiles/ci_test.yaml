@@ -1,0 +1,36 @@
+# CI 疎通確認用。pack -> validate -> unpack -> upload を毎日通すための最小データ。
+title: CI 疎通確認用データ
+code: "99-999-99"
+ttid: "c1000000-0000-4000-8000-000000000001"
+category: その他
+tags: [CI, 試験, sip4d_ros]
+note: |
+  (1) 目的: sip4d_ros の CI で SIP4D-ZIP の生成からアップロードまでを
+      毎日通して疎通を確認するための最小データ。実観測ではない。
+  (2) 収集方法: リポジトリに固定で置いた fixture。
+  (3) 更新頻度: 1 日 1 回。
+  (4) 用語: encoded_data_segN は t,acc_x,acc_y,acc_z の CSV を base64 で
+      2000 文字ごとに分割したもの。acc の単位は m/s^2。
+
+author:
+  name: 東京大学 情報システム工学研究室
+  e-mail: k-okada@jsk.imi.i.u-tokyo.ac.jp
+openflg: 一般公開可能
+testflg: 試験
+license_id: cc-zero
+
+provider_code: "082"
+
+geometry: fixed
+fixed_point: [139.76203972339508, 35.714297871887894]
+
+payload:
+  kind: embed_base64
+  data_schema: imu.acc.v1
+  stride: 2000
+
+entry_title: CI 疎通確認
+timestamp_column: timestamp
+columns:
+  - {name: timestamp,  jname: 収集時刻,   description: 収集終了時刻(日本標準時), type: Datetime}
+  - {name: sample_num, jname: サンプル数, description: CSV の行数,             type: Integer}
