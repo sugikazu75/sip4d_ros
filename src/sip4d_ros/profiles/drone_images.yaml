@@ -1,0 +1,41 @@
+# ドローン斜め写真画像 (SIP4D-ZIP ユニバーサルモデル)
+title: ドローン斜め写真画像
+code: "99-999-99"
+# 災害が変わったら手で振り直す (規格 6.8)
+ttid: "39761877-7541-4bc1-90d8-05685a3d0179"
+category: 画像・動画
+tags: [ドローン, 空撮, 斜め写真, drone]
+note: |
+  (1) 目的: ドローン搭載カメラの斜め写真と撮影地点を災害対応機関で共有する。
+  (2) 収集方法: /stereo/right/image_raw を /gps/fix および /odom と時刻同期し、
+      GPS が一定距離移動するか方位が一定角度変化するごとに 1 枚抽出した。
+      測位できなかったフレームは配信しない。
+  (3) 更新頻度: 飛行 1 回につき 1 ファイル。
+  (4) 用語: heading は真北を 0 度とする時計回りの方位角(度)。
+      encoded_data_segN は JPEG 画像を base64 化し 2000 文字ごとに分割したもので、
+      seg_num 個を順に連結して base64 復号すると元の画像に戻る。
+
+author:
+  name: 東京大学 情報システム工学研究室
+  e-mail: k-okada@jsk.imi.i.u-tokyo.ac.jp
+openflg: 一般公開可能
+testflg: 試験
+license_id: cc-zero
+credit: [東京大学 情報システム工学研究室]
+
+provider_code: "082"
+train_flag: null
+
+geometry: from_record
+
+payload:
+  kind: embed_base64
+  data_schema: drone.oblique.v1
+  stride: 2000
+
+entry_title: ドローン撮影地点
+timestamp_column: timestamp
+columns:
+  - {name: filename,  jname: ファイル名, description: 画像ファイル名}
+  - {name: heading,   jname: 方位角,     description: 真北を0度とする時計回りの方位角, type: Double}
+  - {name: timestamp, jname: 撮影日時,   description: 撮影日時(日本標準時),           type: Datetime}

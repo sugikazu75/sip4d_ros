@@ -1,0 +1,43 @@
+# ルンバの加速度センサ値 (SIP4D-ZIP ユニバーサルモデル)
+title: ルンバの加速度センサ値
+code: "99-999-99"
+# 災害が変わったら手で振り直す (規格 6.8)
+ttid: "ad59cba9-19f9-090e-1fe8-3894542b747b"
+category: その他
+tags: [振動, IMU]
+note: |
+  (1) 目的: 走行ロボットの振動から路面状態を推定する材料を共有する。
+  (2) 収集方法: /imu の acc を 20Hz で 60 秒ぶん保持し、CSV 1 本に書き出したもの。
+  (3) 更新頻度: 60 分ごと。
+  (4) 用語: encoded_data_segN は t,acc_x,acc_y,acc_z の CSV を base64 で
+      2000 文字ごとに分割したもの。seg_num 個を順に連結して base64 復号すると
+      元の CSV に戻る。acc の単位は m/s^2、frame_id は imu_link、
+      t は日本標準時。
+
+author:
+  name: 東京大学 情報システム工学研究室
+  e-mail: k-okada@jsk.imi.i.u-tokyo.ac.jp
+openflg: 一般公開可能
+testflg: 試験
+license_id: cc-zero
+credit: [東京大学 情報システム工学研究室]
+
+provider_code: "082"
+train_flag: null
+
+# 定点運用なので東京大学の座標で固定する
+geometry: fixed
+fixed_point: [139.76203972339508, 35.714297871887894]
+
+payload:
+  kind: embed_base64
+  data_schema: imu.acc.v1
+  stride: 2000
+
+entry_title: 振動情報
+timestamp_column: timestamp
+columns:
+  - {name: timestamp,  jname: 収集時刻,   description: 収集終了時刻(日本標準時), type: Datetime}
+  - {name: sample_num, jname: サンプル数, description: CSV の行数,             type: Integer}
+# data_name / data_type / data_schema / data_size / seg_num /
+# encoded_data_segN は payload の指定から pack が自動生成する
