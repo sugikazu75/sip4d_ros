@@ -1,523 +1,435 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""bag ファイルのカメラ画像を SIP4D-ZIP (JSA-S1016:2023) に変換する。
+
+ROS トピックから画像と GPS / オドメトリを受け取り、一定距離または方位変化
+ごとに 1 枚サンプリングして、規格準拠の SIP4D-ZIP を出力する。
+
+画像の格納方法は ~attachment_mode で選ぶ:
+  embed  (既定) JPEG を base64 分割して地物の属性に埋め込む。
+                imu_data_embed.py と同じ data_type / seg_num / encoded_data_segN 形式。
+  icon        PNG に変換してアイコンファイル + 凡例ファイルとして格納する。
+                規格 6.2 ④ / 6.6 に沿った唯一の「画像ファイルのまま入れる」方法。
+  none        撮影地点の GeoJSON だけを出力する。
 """
-Convert bag file camera images to SIP4D-ZIP format
-Captures images and GPS data from ROS topics
-"""
-import rospy
-import json
+import bisect
+import math
 import os
 import shutil
-import zipfile
-from datetime import datetime, timezone
-from pathlib import Path
-import uuid
+import sys
+
+import rospy
+import cv2
+from cv_bridge import CvBridge
 from sensor_msgs.msg import Image, NavSatFix
 from nav_msgs.msg import Odometry
-from cv_bridge import CvBridge
-import cv2
-import math
 
-try:
-    from PIL import Image as PILImage
-    from PIL.Image import Exif
-    PIL_AVAILABLE = True
-except ImportError:
-    PIL_AVAILABLE = False
-    rospy.logwarn("PIL not available, EXIF metadata will not be added to images")
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
+)
 
-class Bag2SIP4DConverter:
-    def __init__(self, output_dir="/tmp/sip4d_output", gps_distance_threshold=20.0, heading_threshold=20.0, timeout=5.0):
+from sip4d_ros.core.builder import Column, Sip4dZipBuilder, jst_string  # noqa: E402
+from sip4d_ros.core.payload import (  # noqa: E402
+    binary_columns,
+    binary_properties,
+    segments_needed,
+)
+
+ATTACHMENT_MODES = ("embed", "icon", "none")
+
+
+class Bag2SIP4DConverter(object):
+    def __init__(
+        self,
+        output_dir="/tmp/sip4d_output",
+        gps_distance_threshold=20.0,
+        heading_threshold=20.0,
+        timeout=5.0,
+        attachment_mode="embed",
+        provider_code="082",
+        info_code="99-999-99",
+        train_flag=None,
+        testflg="試験",
+        disaster_name="-",
+        match_tolerance=0.5,
+        jpeg_quality=85,
+        icon_size=64,
+    ):
+        if attachment_mode not in ATTACHMENT_MODES:
+            raise ValueError(
+                "~attachment_mode は %s のいずれか" % "/".join(ATTACHMENT_MODES)
+            )
         self.output_dir = output_dir
         self.work_dir = os.path.join(output_dir, "work")
         os.makedirs(self.work_dir, exist_ok=True)
 
-        self.entry_dir = os.path.join(self.work_dir, "images")
-        self.files_dir = os.path.join(self.entry_dir, "files")
-        os.makedirs(self.files_dir, exist_ok=True)
+        self.attachment_mode = attachment_mode
+        self.provider_code = provider_code
+        self.info_code = info_code
+        self.train_flag = train_flag
+        self.testflg = testflg
+        self.disaster_name = disaster_name
+        self.match_tolerance = float(match_tolerance)
+        self.jpeg_quality = int(jpeg_quality)
+        self.icon_size = int(icon_size)
 
         self.bridge = CvBridge()
         self.images = []
-        self.gps_data = {}
-        self.odom_data = {}
+
+        # 時刻でソート済みの観測列。二分探索で最近傍を引く。
+        self.gps_times, self.gps_values = [], []
+        self.odom_times, self.odom_values = [], []
+
         self.last_gps_position = None
         self.last_heading = None
-        self.gps_distance_threshold = gps_distance_threshold  # meters
-        self.heading_threshold = heading_threshold  # degrees
+        self.gps_distance_threshold = float(gps_distance_threshold)
+        self.heading_threshold = float(heading_threshold)
 
-        # Auto-shutdown timeout
-        self.timeout = timeout  # seconds
+        self.skipped_no_gps = 0
+        self.skipped_no_heading = 0
+
+        self.timeout = float(timeout)
         self.last_data_time = None
         self.shutdown_event = False
 
-        # State tracking
-        self.min_lat = 90.0
-        self.min_lon = 180.0
-        self.max_lat = -90.0
-        self.max_lon = -180.0
-
-        # Subscribe to topics
         rospy.Subscriber("/stereo/right/image_raw", Image, self.image_callback)
         rospy.Subscriber("/gps/fix", NavSatFix, self.gps_callback)
         rospy.Subscriber("/odom", Odometry, self.odom_callback)
-
-        # Timer for timeout detection
         rospy.Timer(rospy.Duration(1.0), self._timeout_check)
 
         rospy.loginfo("Bag2SIP4DConverter initialized")
-        rospy.loginfo(f"Output directory: {output_dir}")
-        rospy.loginfo(f"Sampling threshold: distance {gps_distance_threshold}m OR heading {heading_threshold}°")
-        rospy.loginfo(f"Timeout (no data): {timeout} seconds")
+        rospy.loginfo("Output directory: %s", output_dir)
+        rospy.loginfo("Attachment mode: %s", attachment_mode)
+        rospy.loginfo(
+            "Sampling threshold: distance %.1fm OR heading %.1fdeg",
+            self.gps_distance_threshold,
+            self.heading_threshold,
+        )
+        rospy.loginfo("Timeout (no data): %.1f seconds", self.timeout)
+
+    # -- 近傍検索 ---------------------------------------------------------
+
+    @staticmethod
+    def _nearest(times, values, stamp, tolerance):
+        """stamp に最も近い観測を返す。tolerance を超えていれば None。"""
+        if not times:
+            return None
+        index = bisect.bisect_left(times, stamp)
+        candidates = []
+        if index < len(times):
+            candidates.append(index)
+        if index > 0:
+            candidates.append(index - 1)
+        best = min(candidates, key=lambda i: abs(times[i] - stamp))
+        if abs(times[best] - stamp) > tolerance:
+            return None
+        return values[best]
 
     def _calculate_gps_distance(self, lat, lon):
-        """Calculate distance in meters between two GPS points"""
         if self.last_gps_position is None:
-            return float('inf')
-
+            return float("inf")
         lat1, lon1 = self.last_gps_position
-        # Approximate distance in meters (simplified Haversine)
-        lat_diff = (lat - lat1) * 111000  # ~111km per degree latitude
-        lon_diff = (lon - lon1) * 111000 * math.cos(math.radians(lat))  # longitude varies by latitude
-        distance = math.sqrt(lat_diff**2 + lon_diff**2)
-        return distance
+        lat_diff = (lat - lat1) * 111000.0
+        lon_diff = (lon - lon1) * 111000.0 * math.cos(math.radians(lat))
+        return math.sqrt(lat_diff**2 + lon_diff**2)
 
     def _calculate_heading_diff(self, heading):
-        """Calculate heading difference in degrees"""
-        if self.last_heading is None:
-            return float('inf')
-
-        # Calculate shortest angular distance
+        if self.last_heading is None or heading is None:
+            return float("inf")
         diff = abs(heading - self.last_heading)
-        # Wrap around 360 degrees
-        if diff > 180:
-            diff = 360 - diff
-        return diff
+        return 360.0 - diff if diff > 180.0 else diff
 
-    def _float_to_rational(self, value):
-        """Convert float to rational for EXIF (numerator, denominator)"""
-        # For simplicity, use 6 decimal places
-        numerator = int(round(value * 1000000))
-        denominator = 1000000
-        return (numerator, denominator)
-
-    def _save_image_with_exif(self, cv_image, filepath, lat, lon, heading, timestamp):
-        """Save image with EXIF GPS metadata"""
-        if not PIL_AVAILABLE:
-            # Fallback: save without EXIF
-            cv2.imwrite(filepath, cv_image)
-            return
-
-        try:
-            # Ensure lat/lon are floats - handle tuple case
-            if isinstance(lat, (tuple, list)):
-                lat = float(lat[0])
-            else:
-                lat = float(lat)
-
-            if isinstance(lon, (tuple, list)):
-                lon = float(lon[0])
-            else:
-                lon = float(lon)
-
-            # Convert BGR (OpenCV) to RGB (PIL)
-            rgb_image = cv2.cvtColor(cv_image, cv2.COLOR_BGR2RGB)
-            pil_image = PILImage.fromarray(rgb_image)
-
-            # Create EXIF data
-            exif = Exif()
-
-            # GPS IFD (0x8825)
-            gps_ifd = {}
-
-            # GPS latitude
-            lat_ref = "N" if lat >= 0 else "S"
-            lat_abs = abs(lat)
-            lat_deg = int(lat_abs)
-            lat_min = (lat_abs - lat_deg) * 60
-            lat_min_int = int(lat_min)
-            lat_sec = (lat_min - lat_min_int) * 60
-
-            gps_ifd[0x0001] = lat_ref.encode('utf-8')  # GPSLatitudeRef
-            gps_ifd[0x0002] = (
-                (lat_deg, 1),
-                (lat_min_int, 1),
-                (int(lat_sec * 100), 100)
-            )  # GPSLatitude
-
-            # GPS longitude
-            lon_ref = "E" if lon >= 0 else "W"
-            lon_abs = abs(lon)
-            lon_deg = int(lon_abs)
-            lon_min = (lon_abs - lon_deg) * 60
-            lon_min_int = int(lon_min)
-            lon_sec = (lon_min - lon_min_int) * 60
-
-            gps_ifd[0x0003] = lon_ref.encode('utf-8')  # GPSLongitudeRef
-            gps_ifd[0x0004] = (
-                (lon_deg, 1),
-                (lon_min_int, 1),
-                (int(lon_sec * 100), 100)
-            )  # GPSLongitude
-
-            # Set GPS IFD
-            exif[0x8825] = gps_ifd
-
-            # Save with EXIF
-            pil_image.save(filepath, "jpeg", exif=exif, quality=95)
-            rospy.logdebug(f"Saved {filepath} with GPS EXIF: ({lat:.6f}, {lon:.6f})")
-
-        except Exception as e:
-            rospy.logwarn(f"Failed to save EXIF: {e} (lat type: {type(lat)}, lon type: {type(lon)}), saving without metadata")
-            cv2.imwrite(filepath, cv_image)
+    # -- コールバック -----------------------------------------------------
 
     def _timeout_check(self, event):
-        """Check if data reception has timed out"""
         if self.last_data_time is None:
             return
-
-        time_since_last = rospy.get_time() - self.last_data_time
-        if time_since_last > self.timeout and not self.shutdown_event:
-            rospy.loginfo(f"No data for {self.timeout}s - bag playback finished, shutting down...")
+        if (
+            rospy.get_time() - self.last_data_time > self.timeout
+            and not self.shutdown_event
+        ):
+            rospy.loginfo(
+                "No data for %.1fs - bag playback finished, shutting down...",
+                self.timeout,
+            )
             self.shutdown_event = True
             rospy.signal_shutdown("Bag playback complete, generating SIP4D-ZIP")
 
+    def gps_callback(self, msg):
+        stamp = msg.header.stamp.to_sec()
+        # NavSatStatus.STATUS_NO_FIX == -1。測位できていない値は捨てる。
+        if msg.status.status < 0:
+            return
+        if math.isnan(msg.latitude) or math.isnan(msg.longitude):
+            return
+        index = bisect.bisect_right(self.gps_times, stamp)
+        self.gps_times.insert(index, stamp)
+        self.gps_values.insert(index, (msg.latitude, msg.longitude, msg.altitude))
+
+    def odom_callback(self, msg):
+        stamp = msg.header.stamp.to_sec()
+        q = msg.pose.pose.orientation
+        siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+        cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+        yaw = math.atan2(siny_cosp, cosy_cosp)
+        # 真北を 0 度とする時計回りの方位角に直す
+        heading = (90.0 - math.degrees(yaw)) % 360.0
+        index = bisect.bisect_right(self.odom_times, stamp)
+        self.odom_times.insert(index, stamp)
+        self.odom_values.insert(index, heading)
+
     def image_callback(self, msg):
-        """Process incoming image"""
         try:
-            # Update last data time
             self.last_data_time = rospy.get_time()
+            stamp = msg.header.stamp.to_sec()
 
-            # Get timestamp first
-            timestamp_sec = msg.header.stamp.secs
-            timestamp_nsec = msg.header.stamp.nsecs
-            stamp_key = f"{timestamp_sec}.{timestamp_nsec}"
-            frame_id = msg.header.seq
+            gps = self._nearest(
+                self.gps_times, self.gps_values, stamp, self.match_tolerance
+            )
+            if gps is None:
+                # 既定座標で埋めると実在しない地点のデータを配信することになる。
+                self.skipped_no_gps += 1
+                return
+            lat, lon = float(gps[0]), float(gps[1])
 
-            # Convert timestamp to ISO8601 (needed for EXIF)
-            iso_timestamp = datetime.fromtimestamp(
-                timestamp_sec + timestamp_nsec / 1e9,
-                tz=timezone.utc
-            ).isoformat(timespec='milliseconds').replace('+00:00', '+09:00')
-
-            # Get GPS data first to check if we should sample this image
-            if stamp_key in self.gps_data:
-                gps = self.gps_data[stamp_key]
-                lat, lon = float(gps['lat']), float(gps['lon'])
-            else:
-                # Use nearest GPS data
-                lat, lon = self._get_nearest_gps(timestamp_sec)
-                lat, lon = float(lat), float(lon)
-
-            # Calculate heading from odometry (if available)
-            heading = self._get_heading_at_time(timestamp_sec, timestamp_nsec)
-
-            # Check sampling thresholds: distance OR heading
-            distance = self._calculate_gps_distance(lat, lon)
-            heading_diff = self._calculate_heading_diff(heading)
-
-            # Check if either distance or heading exceeded threshold
-            distance_exceeded = (self.last_gps_position is not None and
-                                distance >= self.gps_distance_threshold)
-            heading_exceeded = (self.last_heading is not None and
-                               heading_diff >= self.heading_threshold)
-
-            if self.last_gps_position is None or self.last_heading is None:
-                # First frame, always capture
-                pass
-            elif not (distance_exceeded or heading_exceeded):
-                # Neither distance nor heading threshold exceeded, skip
+            heading = self._nearest(
+                self.odom_times, self.odom_values, stamp, self.match_tolerance
+            )
+            if heading is None:
+                self.skipped_no_heading += 1
                 return
 
-            # Update last position and heading
+            distance = self._calculate_gps_distance(lat, lon)
+            heading_diff = self._calculate_heading_diff(heading)
+            if self.last_gps_position is not None and self.last_heading is not None:
+                if (
+                    distance < self.gps_distance_threshold
+                    and heading_diff < self.heading_threshold
+                ):
+                    return
+
             self.last_gps_position = (lat, lon)
             self.last_heading = heading
 
-            # Only now process the image
             cv_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
-
-            # Create filename with frame number
-            filename = f"image_{frame_id:06d}.jpg"
-            filepath = os.path.join(self.files_dir, filename)
-
-            # Save image as JPEG (EXIF metadata disabled temporarily due to type issues)
-            # TODO: Fix EXIF GPS metadata embedding
-            cv2.imwrite(filepath, cv_image)
-
-            # Store image info
-            self.images.append({
-                'filename': filename,
-                'timestamp': iso_timestamp,
-                'seq': frame_id,
-                'lat': lat,
-                'lon': lon,
-                'heading': heading,
-                'distance': distance
-            })
-
-            # Update spatial bounds
-            self.min_lat = min(self.min_lat, lat)
-            self.max_lat = max(self.max_lat, lat)
-            self.min_lon = min(self.min_lon, lon)
-            self.max_lon = max(self.max_lon, lon)
-
-            rospy.loginfo(f"Image {frame_id}: {filename} at ({lat:.4f}, {lon:.4f}), "
-                         f"distance={distance:.1f}m, heading_diff={heading_diff:.1f}°, heading={heading:.1f}°")
-
-        except Exception as e:
-            rospy.logerr(f"Error processing image: {e}")
-
-    def gps_callback(self, msg):
-        """Store GPS data with timestamp"""
-        stamp_key = f"{msg.header.stamp.secs}.{msg.header.stamp.nsecs}"
-        self.gps_data[stamp_key] = {
-            'lat': msg.latitude,
-            'lon': msg.longitude,
-            'alt': msg.altitude
-        }
-
-    def odom_callback(self, msg):
-        """Store odometry data for heading calculation"""
-        stamp = msg.header.stamp.secs + msg.header.stamp.nsecs / 1e9
-
-        # Extract heading from quaternion
-        qx = msg.pose.pose.orientation.x
-        qy = msg.pose.pose.orientation.y
-        qz = msg.pose.pose.orientation.z
-        qw = msg.pose.pose.orientation.w
-
-        # Convert quaternion to yaw (heading)
-        siny_cosp = 2 * (qw * qz + qx * qy)
-        cosy_cosp = 1 - 2 * (qy * qy + qz * qz)
-        yaw = math.atan2(siny_cosp, cosy_cosp)
-
-        # Convert to degrees (0-360), where 0 is North
-        heading = math.degrees(yaw) + 90
-        heading = heading % 360
-
-        self.odom_data[stamp] = {
-            'heading': heading,
-            'x': msg.pose.pose.position.x,
-            'y': msg.pose.pose.position.y
-        }
-
-    def _get_nearest_gps(self, timestamp_sec):
-        """Get nearest GPS data to timestamp"""
-        if not self.gps_data:
-            # Return default Tokyo area
-            return 35.6762, 139.6503
-
-        # Find nearest timestamp in gps_data
-        gps_times = [float(k.split('.')[0]) for k in self.gps_data.keys()]
-        if not gps_times:
-            return 35.6762, 139.6503
-
-        nearest_time = min(gps_times, key=lambda t: abs(t - timestamp_sec))
-        nearest_key = [k for k in self.gps_data.keys()
-                       if float(k.split('.')[0]) == nearest_time][0]
-
-        gps = self.gps_data[nearest_key]
-        return gps['lat'], gps['lon']
-
-    def _get_heading_at_time(self, timestamp_sec, timestamp_nsec):
-        """Get heading from nearest odometry data"""
-        stamp = timestamp_sec + timestamp_nsec / 1e9
-
-        if not self.odom_data:
-            # Return dummy heading based on sequence number
-            return (len(self.images) * 10) % 360
-
-        # Find nearest timestamp
-        odom_times = list(self.odom_data.keys())
-        if not odom_times:
-            return (len(self.images) * 10) % 360
-
-        nearest_time = min(odom_times, key=lambda t: abs(t - stamp))
-        return self.odom_data[nearest_time]['heading']
-
-    def create_geojson(self):
-        """Create GeoJSON with image locations and headings"""
-        features = []
-
-        for img_info in self.images:
-            feature = {
-                "type": "Feature",
-                "geometry": {
-                    "type": "Point",
-                    "coordinates": [img_info['lon'], img_info['lat']]
-                },
-                "properties": {
-                    "filename": img_info['filename'],
-                    "heading": img_info['heading'],
-                    "timestamp": img_info['timestamp'],
-                    "_attachedFiles": [
-                        {
-                            "filename": img_info['filename'],
-                            "filetype": "JPG"
-                        }
-                    ]
+            seq = msg.header.seq
+            self.images.append(
+                {
+                    "filename": "image_%06d.jpg" % seq,
+                    "timestamp": jst_string(stamp),
+                    "epoch": stamp,
+                    "seq": seq,
+                    "lat": lat,
+                    "lon": lon,
+                    "heading": heading,
+                    "image": cv_image,
                 }
-            }
-            features.append(feature)
+            )
+            rospy.loginfo(
+                "Image %d at (%.6f, %.6f) distance=%.1fm "
+                "heading=%.1fdeg (diff %.1fdeg)",
+                seq,
+                lat,
+                lon,
+                distance,
+                heading,
+                heading_diff,
+            )
+        except Exception as exc:  # noqa: BLE001 - bag 再生を止めないため
+            rospy.logerr("Error processing image: %s", exc)
 
-        return {
-            "type": "FeatureCollection",
-            "features": features
-        }
+    # -- 出力 -------------------------------------------------------------
 
-    def create_schema(self):
-        """Create schema.json"""
-        return {
-            "type": "object",
-            "properties": {
-                "filename": {
-                    "type": "string",
-                    "description": "Image filename"
-                },
-                "heading": {
-                    "type": "number",
-                    "description": "Camera heading angle (0=North, 90=East, 180=South, 270=West)",
-                    "minimum": 0,
-                    "maximum": 360
-                },
-                "timestamp": {
-                    "type": "string",
-                    "description": "Image timestamp (ISO8601)"
-                }
-            },
-            "required": ["filename", "heading", "timestamp"]
-        }
+    def _encode_jpeg(self, cv_image):
+        ok, buf = cv2.imencode(
+            ".jpg", cv_image, [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality]
+        )
+        if not ok:
+            raise RuntimeError("JPEG エンコードに失敗した")
+        return buf.tobytes()
 
-    def create_metadata(self):
-        """Create sip4d_zip_meta.json"""
-        now = datetime.now(tz=timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', '+09:00')
-        start_time = self.images[0]['timestamp'] if self.images else now
-        end_time = self.images[-1]['timestamp'] if self.images else now
+    def _encode_png(self, cv_image):
+        ok, buf = cv2.imencode(".png", cv_image)
+        if not ok:
+            raise RuntimeError("PNG エンコードに失敗した")
+        return buf.tobytes()
 
-        return {
-            "format": "SIP4D-ZIP",
-            "version": "2.0",
-            "title": "ドローン斜め写真画像",
-            "dataId": str(uuid.uuid4()),
-            "timeTrackingId": str(uuid.uuid4()),
-            "payloadType": "VECTOR",
-            "informationTypeCode": "universal",
-            "tags": ["drone", "aerial", "oblique", "camera"],
-            "sharedDate": now,
-            "updateDate": now,
-            "informationDate": end_time,
-            "author": {
-                "name": "sip4d_ros",
-                "e-mail": "info@example.jp"
-            },
-            "maintainer": {
-                "name": "sip4d_ros",
-                "e-mail": "info@example.jp"
-            },
-            "disasterInformation": {
-                "name": "-"
-            },
-            "usePossibilities": ["制限なし"],
-            "secondaryUsePossibilities": ["制限なし"],
-            "tertiaryUsePossibility": False,
-            "operationType": "試験",
-            "registrationType": "登録",
-            "characterCode": "UTF-8",
-            "licenseId": "cc-zero",
-            "spatial": {
-                "minimumLatitude": self.min_lat,
-                "minimumLongitude": self.min_lon,
-                "maximumLatitude": self.max_lat,
-                "maximumLongitude": self.max_lon
-            },
-            "entries": {
-                "images": {
-                    "fileType": "GeoJSON",
-                    "title": "Camera Images",
-                    "updateDate": now,
-                    "informationDate": end_time
-                }
-            },
-            "language": "ja"
-        }
+    def _build_note(self):
+        return (
+            "(1) 目的: ドローン搭載カメラの斜め写真と撮影地点を災害対応機関で共有する。\n"
+            "(2) 作成方法: ROS の /stereo/right/image_raw を /gps/fix および /odom と"
+            "時刻同期し、GPS が %.0fm 移動するか方位が %.0f度変化するごとに 1 枚抽出した。\n"
+            "(3) 更新頻度: 飛行 1 回につき 1 ファイル。\n"
+            "(4) 用語: heading は真北を 0 度とする時計回りの方位角(度)。%s"
+            % (
+                self.gps_distance_threshold,
+                self.heading_threshold,
+                self._attachment_note(),
+            )
+        )
+
+    def _attachment_note(self):
+        if self.attachment_mode == "embed":
+            return (
+                "encoded_data_segN は JPEG 画像を base64 化し 2000 文字ごとに"
+                "分割したもので、seg_num 個を順に連結して復号すると元の画像に戻る。"
+            )
+        if self.attachment_mode == "icon":
+            return (
+                "画像は凡例ファイルが参照するアイコンファイル(PNG)として"
+                "同梱している。filename 属性が対応するアイコン名を示す。"
+            )
+        return "画像本体は含まず、撮影地点と方位のみを収録している。"
 
     def create_zip(self):
-        """Create SIP4D-ZIP file"""
         if not self.images:
             rospy.logwarn("No images captured")
-            return False
+            return None
 
-        try:
-            rospy.loginfo(f"Creating SIP4D-ZIP with {len(self.images)} images...")
+        self.images.sort(key=lambda item: item["epoch"])
+        builder = Sip4dZipBuilder(
+            title="ドローン斜め写真画像",
+            note=self._build_note(),
+            provider_code=self.provider_code,
+            code=self.info_code,
+            category="画像・動画",
+            tags=["ドローン", "空撮", "斜め写真", "drone"],
+            train_flag=self.train_flag,
+            author_name="東京大学 情報システム工学研究室",
+            author_email="k-okada@jsk.imi.i.u-tokyo.ac.jp",
+            disaster_name=self.disaster_name,
+            openflg="一般公開可能",
+            testflg=self.testflg,
+            license_id="cc-zero",
+            credit=["東京大学 情報システム工学研究室"],
+            # 観測データなので information_date は最後の撮影時刻
+            information_date=self.images[-1]["epoch"],
+        )
 
-            # Create GeoJSON
-            geojson = self.create_geojson()
-            geojson_path = os.path.join(self.entry_dir, "features.geojson")
-            with open(geojson_path, 'w', encoding='utf-8') as f:
-                json.dump(geojson, f, ensure_ascii=False, indent=2)
+        columns = [
+            Column("filename", "ファイル名", "画像ファイル名"),
+            Column(
+                "heading",
+                "方位角",
+                "カメラの方位角(0=北, 90=東, 180=南, 270=西)",
+                type_="Double",
+            ),
+            Column("timestamp", "撮影日時", "撮影日時(日本標準時)", type_="Datetime"),
+        ]
 
-            # Create schema
-            schema = self.create_schema()
-            schema_path = os.path.join(self.entry_dir, "schema.json")
-            with open(schema_path, 'w', encoding='utf-8') as f:
-                json.dump(schema, f, ensure_ascii=False, indent=2)
+        payloads = {}
+        if self.attachment_mode == "embed":
+            for item in self.images:
+                payloads[item["filename"]] = self._encode_jpeg(item["image"])
+            max_seg = max(segments_needed(len(data)) for data in payloads.values())
+            columns += binary_columns(max_seg)
+            rospy.loginfo(
+                "Embedding %d images as base64 (max %d segments)",
+                len(payloads),
+                max_seg,
+            )
+        elif self.attachment_mode == "icon":
+            for item in self.images:
+                name = os.path.splitext(item["filename"])[0] + ".png"
+                payloads[name] = self._encode_png(item["image"])
 
-            # Create metadata
-            metadata = self.create_metadata()
-            metadata_path = os.path.join(self.work_dir, "sip4d_zip_meta.json")
-            with open(metadata_path, 'w', encoding='utf-8') as f:
-                json.dump(metadata, f, ensure_ascii=False, indent=2)
+        layer = builder.new_layer(
+            "ドローン撮影地点", columns, updated=self.images[-1]["epoch"]
+        )
 
-            # Create ZIP
-            zip_filename = f"drone_images_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
-            zip_path = os.path.join(self.output_dir, zip_filename)
+        classes = []
+        for item in self.images:
+            props = {
+                "filename": item["filename"],
+                "heading": round(item["heading"], 6),
+                "timestamp": item["timestamp"],
+            }
+            if self.attachment_mode == "embed":
+                props.update(
+                    binary_properties(
+                        None,
+                        data=payloads[item["filename"]],
+                        name=item["filename"],
+                        mime="image/jpeg",
+                    )
+                )
+            elif self.attachment_mode == "icon":
+                name = os.path.splitext(item["filename"])[0] + ".png"
+                builder.add_icon(name, payloads[name])
+                classes.append(
+                    {
+                        "title": item["timestamp"],
+                        "value": item["filename"],
+                        "point_type": "icon",
+                        "icon": name,
+                        "size": self.icon_size,
+                    }
+                )
+            layer.add_point(item["lon"], item["lat"], props)
 
-            with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-                zf.write(metadata_path, arcname="sip4d_zip_meta.json")
-                zf.write(geojson_path, arcname="images/features.geojson")
-                zf.write(schema_path, arcname="images/schema.json")
+        if self.attachment_mode == "icon":
+            layer.style = {
+                "num_class": len(classes),
+                "type": "point",
+                "note": "撮影画像そのものをアイコンとして表示する",
+                "column": "filename",
+                "classes": classes,
+            }
 
-                for img_file in os.listdir(self.files_dir):
-                    img_path = os.path.join(self.files_dir, img_file)
-                    zf.write(img_path, arcname=f"images/files/{img_file}")
-
-            rospy.loginfo(f"✓ Created: {zip_path}")
-            rospy.loginfo(f"✓ Total images: {len(self.images)}")
-            return True
-
-        except Exception as e:
-            rospy.logerr(f"Error creating ZIP: {e}")
-            return False
+        zip_path = os.path.join(self.output_dir, builder.default_zip_name())
+        builder.build(zip_path)
+        rospy.loginfo("Created: %s (%d bytes)", zip_path, os.path.getsize(zip_path))
+        rospy.loginfo("Total images: %d", len(self.images))
+        if self.skipped_no_gps:
+            rospy.logwarn(
+                "Skipped %d images without a matching GPS fix " "(within %.2fs)",
+                self.skipped_no_gps,
+                self.match_tolerance,
+            )
+        if self.skipped_no_heading:
+            rospy.logwarn(
+                "Skipped %d images without matching odometry " "(within %.2fs)",
+                self.skipped_no_heading,
+                self.match_tolerance,
+            )
+        return zip_path
 
     def cleanup(self):
-        """Clean up work directory"""
         if os.path.exists(self.work_dir):
             shutil.rmtree(self.work_dir)
 
+
 def main():
-    rospy.init_node('bag2sip4d_converter', anonymous=True)
-
-    output_dir = rospy.get_param('~output_dir', '/tmp/sip4d_output')
-    gps_distance_threshold = rospy.get_param('~gps_distance_threshold', 20.0)
-    heading_threshold = rospy.get_param('~heading_threshold', 20.0)
-    timeout = rospy.get_param('~timeout', 5.0)
-
-    converter = Bag2SIP4DConverter(output_dir, gps_distance_threshold, heading_threshold, timeout)
-
+    rospy.init_node("bag2sip4d_converter", anonymous=True)
+    converter = Bag2SIP4DConverter(
+        output_dir=rospy.get_param("~output_dir", "/tmp/sip4d_output"),
+        gps_distance_threshold=rospy.get_param("~gps_distance_threshold", 20.0),
+        heading_threshold=rospy.get_param("~heading_threshold", 20.0),
+        timeout=rospy.get_param("~timeout", 5.0),
+        attachment_mode=rospy.get_param("~attachment_mode", "embed"),
+        provider_code=rospy.get_param("~provider_code", "082"),
+        info_code=rospy.get_param("~info_code", "99-999-99"),
+        train_flag=rospy.get_param("~train_flag", None) or None,
+        testflg=rospy.get_param("~testflg", "試験"),
+        disaster_name=rospy.get_param("~disaster_name", "-"),
+        match_tolerance=rospy.get_param("~match_tolerance", 0.5),
+        jpeg_quality=rospy.get_param("~jpeg_quality", 85),
+        icon_size=rospy.get_param("~icon_size", 64),
+    )
     try:
         rospy.spin()
-    except KeyboardInterrupt:
-        rospy.loginfo("Shutting down (Ctrl+C)...")
-    except rospy.ROSInterruptException:
-        pass
+    except (KeyboardInterrupt, rospy.ROSInterruptException):
+        rospy.loginfo("Shutting down...")
     finally:
-        rospy.loginfo(f"Creating SIP4D-ZIP with {len(converter.images)} sampled images...")
-        if converter.images:
+        try:
             if converter.create_zip():
-                rospy.loginfo("✓ SIP4D-ZIP creation succeeded")
+                rospy.loginfo("SIP4D-ZIP creation succeeded")
             else:
-                rospy.loginfo("✗ SIP4D-ZIP creation failed")
-        else:
-            rospy.logwarn("✗ No images captured")
+                rospy.logwarn("No images captured, nothing to upload")
+        except Exception as exc:  # noqa: BLE001
+            rospy.logerr("SIP4D-ZIP creation failed: %s", exc)
         converter.cleanup()
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()
