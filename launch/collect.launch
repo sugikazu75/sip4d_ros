@@ -1,0 +1,29 @@
+<?xml version="1.0"?>
+<!-- bag を再生して capture ディレクトリを作る。ZIP 生成は sip4d_pack.py 側。 -->
+<launch>
+  <arg name="task"     default="drone_images" doc="drone_images | imu" />
+  <arg name="bagfile"  default="$(find sip4d_ros)/sequence03.bag" />
+  <arg name="output"   default="/tmp/sip4d_capture" />
+  <arg name="rate"     default="50.0" doc="Playback rate (1.0 = realtime)" />
+  <arg name="timeout"  default="5.0"  doc="Seconds without data before finishing" />
+
+  <arg name="gps_distance_threshold" default="20.0" doc="Sample when GPS moves this far (m)" />
+  <arg name="heading_threshold"      default="20.0" doc="Sample when heading changes this much (deg)" />
+  <arg name="window_sec"             default="60.0" doc="imu: seconds per CSV file" />
+  <arg name="interval_sec"           default="0.05" doc="imu: seconds between samples" />
+
+  <!-- 収集器を先に上げて、bag の頭を取りこぼさないようにする -->
+  <node pkg="sip4d_ros" type="sip4d_collect.py" name="sip4d_collect"
+        output="screen" launch-prefix="bash -c 'sleep 1; $0 $@' ">
+    <param name="task"    value="$(arg task)" />
+    <param name="output"  value="$(arg output)" />
+    <param name="timeout" value="$(arg timeout)" />
+    <param name="gps_distance_threshold" value="$(arg gps_distance_threshold)" />
+    <param name="heading_threshold"      value="$(arg heading_threshold)" />
+    <param name="window_sec"             value="$(arg window_sec)" />
+    <param name="interval_sec"           value="$(arg interval_sec)" />
+  </node>
+
+  <node pkg="rosbag" type="play" name="bag_player" respawn="false"
+        args="--rate=$(arg rate) $(arg bagfile)" output="screen" />
+</launch>

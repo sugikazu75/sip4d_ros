@@ -3,7 +3,7 @@ from setuptools import setup
 from catkin_pkg.python_setup import generate_distutils_setup
 
 setup_args = generate_distutils_setup(
-    packages=["sip4d_ros", "sip4d_ros.core"],
+    packages=["sip4d_ros", "sip4d_ros.core", "sip4d_ros.collectors"],
     package_dir={"": "src"},
     package_data={"sip4d_ros": ["profiles/*.yaml"]},
 )

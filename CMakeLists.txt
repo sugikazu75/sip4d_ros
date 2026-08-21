@@ -10,6 +10,7 @@ catkin_package()
 
 # Install scripts
 catkin_install_python(PROGRAMS
+  scripts/sip4d_collect.py
   scripts/sip4d_pack.py
   scripts/sip4d_unpack.py
   scripts/sip4d_validate.py
