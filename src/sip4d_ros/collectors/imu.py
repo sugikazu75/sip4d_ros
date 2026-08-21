@@ -131,6 +131,9 @@ class ImuCollector(CollectorNode):
         )
         rospy.loginfo("%s: %d サンプル", filename, len(rows))
 
+    def flush_pending(self):
+        self.flush()
+
     def finish(self):
         self.flush()
         super(ImuCollector, self).finish()

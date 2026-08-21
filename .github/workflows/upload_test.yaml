@@ -1,32 +1,64 @@
+name: SIP4D-ZIP
+
 on:
+  push:
+  pull_request:
   schedule:
     - cron: '0 0 * * *'
   workflow_dispatch:
 
 jobs:
-  upload:
+  # 圧縮から検証・往復までを通す。認証情報が要らないので fork の PR でも動く。
+  build:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v3
-    - name: Upload sample data
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.10'
+    - name: Install dependencies
+      run: pip install --quiet pyyaml pytest requests
+
+    - name: Unit tests
+      run: python -m pytest test/ -q
+
+    - name: Pack
+      run: python scripts/sip4d_pack.py test/fixtures/capture_ci --profile ci_test -o ci.zip
+
+    - name: Validate against JSA-S1016:2023
+      run: python scripts/sip4d_validate.py ci.zip
+
+    - name: Unpack and compare byte for byte
+      run: |
+        python scripts/sip4d_unpack.py ci.zip restored
+        cmp restored/ci_sample.txt test/fixtures/capture_ci/files/ci_sample.txt
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: sip4d-zip
+        path: ci.zip
+
+  # 実際に SIP4D が受け取れるかを確認する。secrets が要るのでここだけ分ける。
+  upload:
+    needs: build
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.10'
+    - name: Install dependencies
+      run: pip install --quiet pyyaml requests
+
+    - name: Pack and validate
+      run: |
+        python scripts/sip4d_pack.py test/fixtures/capture_ci --profile ci_test -o ci.zip
+        python scripts/sip4d_validate.py ci.zip
+
+    - name: Upload to SIP4D
       env:
         SIP4D_UPLOAD_USER: ${{ secrets.SIP4D_UPLOAD_USER }}
         SIP4D_UPLOAD_PASSWD: ${{ secrets.SIP4D_UPLOAD_PASSWD }}
         SIP4D_UPLOAD_URL: ${{ secrets.SIP4D_UPLOAD_URL }}
-      run: python scripts/sip4d_https_upload.py -f sample_data/082_99-999-99_20250317120000_1.zip
-
-  env_test:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-    steps:
-    - name: Checkout code
-      uses: actions/checkout@v3
-    - name: Environment variable test
-      env:
-        DUMMY1: ${{ secrets.DUMMY1 }}
-        DUMMY2: ${{ secrets.DUMMY2 }}
-      run: python scripts/env_test.py
+      run: python scripts/sip4d_upload.py -f ci.zip

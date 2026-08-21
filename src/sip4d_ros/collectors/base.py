@@ -8,6 +8,7 @@ ROS に依存するのはこのパッケージだけ。収集器は capture を�
 import bisect
 import math
 import os
+import threading
 
 import rospy
 
@@ -111,10 +112,13 @@ class CollectorNode(object):
 
     def __init__(self, output_dir, timeout=5.0, source=None):
         self.output_dir = output_dir
-        self.writer = CaptureWriter(output_dir, task=self.task, source=source or {})
+        self.source = dict(source or {})
+        self._writer_lock = threading.Lock()
+        self.writer = CaptureWriter(output_dir, task=self.task, source=self.source)
         self.timeout = float(timeout)
         self._last_data_time = None
         self._shutting_down = False
+        self._closed = False
         self.record_num = 0
         rospy.Timer(rospy.Duration(1.0), self._check_timeout)
         rospy.loginfo("capture: %s", os.path.abspath(output_dir))
@@ -133,10 +137,33 @@ class CollectorNode(object):
             rospy.signal_shutdown("collection complete")
 
     def emit(self, record):
-        self.writer.append(record)
-        self.record_num += 1
+        with self._writer_lock:
+            self.writer.append(record)
+            self.record_num += 1
+
+    def flush_pending(self):
+        """溜めている途中のデータを書き出す。必要な収集器が上書きする。"""
+
+    def rotate(self, next_dir):
+        """いまの capture を閉じて次を開き、閉じたディレクトリと件数を返す。
+
+        常時運用で「一定時間ぶんを 1 つの capture にまとめて送る」ために使う。
+        書き出し中にコールバックが来ても壊れないようロックで守る。
+        """
+        self.flush_pending()
+        with self._writer_lock:
+            self.writer.close()
+            done_dir, done_num = self.output_dir, self.record_num
+            self.output_dir = next_dir
+            self.writer = CaptureWriter(next_dir, task=self.task, source=self.source)
+            self.record_num = 0
+        return done_dir, done_num
 
     def finish(self):
         """shutdown 時に必ず呼ぶ。派生クラスは残りを吐き出してから super()。"""
-        self.writer.close()
+        with self._writer_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self.writer.close()
         rospy.loginfo("collected %d records -> %s", self.record_num, self.output_dir)
