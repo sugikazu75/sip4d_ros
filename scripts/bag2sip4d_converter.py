@@ -8,7 +8,7 @@ import json
 import os
 import shutil
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import uuid
 from sensor_msgs.msg import Image, NavSatFix
@@ -25,8 +25,30 @@ except ImportError:
     PIL_AVAILABLE = False
     rospy.logwarn("PIL not available, EXIF metadata will not be added to images")
 
+JST = timezone(timedelta(hours=9))
+
+
+def _iso8601(dt):
+    """ISO8601 extended format: TZ offset required, milliseconds not omitted"""
+    return dt.astimezone(JST).isoformat(timespec="milliseconds")
+
+
+# --- Operational policy values -------------------------------------------
+# These fields became required in v2. The spec (p.28-29) describes what each
+# one means but never lists the vocabulary they may take, so the values below
+# are provisional, carried over from the v1.1 openflg / testflg fields.
+# Replace them once the official vocabulary is confirmed.
+# The literals stay Japanese because they are the data written to the ZIP.
+USE_POSSIBILITY = "一般公開可能"       # Primary use: who is allowed to view the data
+SECOND_POSSIBILITY = "一般公開可能"     # Secondary use: who may download and redistribute
+TERTIARY_USE_POSSIBILITY = True        # Tertiary use: redistributable (licenseId is cc-zero)
+OPERATION_TYPE = "試験"                # One of 本番 / 訓練 / 試験 (production / drill / test)
+REGISTRATION_TYPE = "登録"             # One of 登録 / 訂正 / メタデータのみ訂正 / 登録取消
+                                       # (register / correct / correct metadata only / revoke)
+
+
 # Map file extension to the attachment type name used in _attachedFiles.filetype
-# (spec: "添付ファイルの種類  PNG, JPEGなど")
+# (spec: attachment file type, e.g. PNG, JPEG)
 _FILETYPE_BY_EXT = {
     ".jpg": "JPEG",
     ".jpeg": "JPEG",
@@ -41,8 +63,15 @@ def _attachment_filetype(filename):
 
 
 class Bag2SIP4DConverter:
-    def __init__(self, output_dir="/tmp/sip4d_output", gps_distance_threshold=20.0, heading_threshold=20.0, timeout=5.0):
+    def __init__(self, output_dir="/tmp/sip4d_output", gps_distance_threshold=20.0, heading_threshold=20.0, timeout=5.0,
+                 filename_prefix="features", time_tracking_id=None):
         self.output_dir = output_dir
+        # entries[].filenamePrefix. The geojson / schema / legend filenames are
+        # all derived from this, so it must never be spelled out anywhere else.
+        self.filename_prefix = filename_prefix
+        # Identifies the same data across updates, so it should stay fixed for
+        # a given operation. Pass it in to keep it stable between runs.
+        self.time_tracking_id = time_tracking_id or str(uuid.uuid4())
         self.work_dir = os.path.join(output_dir, "work")
         os.makedirs(self.work_dir, exist_ok=True)
 
@@ -460,18 +489,31 @@ class Bag2SIP4DConverter:
         }
 
     def create_metadata(self):
-        """Create sip4d_zip_meta.json"""
-        now = datetime.now(tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')
-        end = self.images[-1]['timestamp'] if self.images else now
+        """Create sip4d_zip_meta.json in SIP4D-ZIP v2.0 format"""
+        now = _iso8601(datetime.now(tz=JST))
+
+        if self.images:
+            information_date = _iso8601(
+                datetime.fromisoformat(self.images[-1]['timestamp'])
+            )
+        else:
+            information_date = now
 
         return {
-            "version": "1",
-            "title": "ドローン斜め写真画像",
-            "updated": now,
-            "information_date": datetime.fromisoformat(end).strftime('%Y-%m-%dT%H:%M:%S'),
-            "code": "99-999-99",
-            "category": "その他",
             "format": "SIP4D-ZIP",
+            "version": "2.0",
+            "title": "ドローン斜め写真画像",
+            "code": "99-999-99",
+            # dataId identifies this ZIP; timeTrackingId identifies the data
+            # across updates, so only dataId is regenerated every run.
+            "dataId": str(uuid.uuid4()),
+            "timeTrackingId": self.time_tracking_id,
+            "payloadType": "VECTOR",
+            "informationTypeCode": "universal",
+            "tags": ["drone", "aerial", "oblique", "camera"],
+            "shareDate": now,
+            "updateDate": now,
+            "informationDate": information_date,
             "author": {
                 "name": "sip4d_ros",
                 "e-mail": "info@example.jp"
@@ -480,26 +522,31 @@ class Bag2SIP4DConverter:
                 "name": "sip4d_ros",
                 "e-mail": "info@example.jp"
             },
-            "disaster": {
+            "disasterInformation": {
                 "name": "-"
             },
-            "openflg": "一般公開可能",
-            "ttid": str(uuid.uuid4()),
-            "lgcode": None,
-            "license_id": "cc-zero",
-            "tags": ["drone", "aerial", "oblique", "camera"],
-            "testflg": "試験",
-            "crs": "4326",
-            "character": "UTF-8",
+            "usePossibility": USE_POSSIBILITY,
+            "secondPossibility": SECOND_POSSIBILITY,
+            "tertiaryUsePossibility": TERTIARY_USE_POSSIBILITY,
+            "operationType": OPERATION_TYPE,
+            "registrationType": REGISTRATION_TYPE,
+            "characterCode": "UTF-8",
+            "licenseId": "cc-zero",
             "note": "",
-            "entry_num": 1,
-            "entry": [{
-                "type": "GeoJSON",
+            "spatial": {
+                "minimumLatitude": self.min_lat,
+                "minimumLongitude": self.min_lon,
+                "maximumLatitude": self.max_lat,
+                "maximumLongitude": self.max_lon
+            },
+            "entries": [{
+                "filetype": "GeoJSON",
                 "title": "Camera Images",
-                "file": "features.geojson",
-                "updated": now,
-                "bbox": [self.min_lon, self.min_lat, self.max_lon, self.max_lat]
-            }]
+                "filenamePrefix": self.filename_prefix,
+                "updateDate": now,
+                "informationDate": information_date
+            }],
+            "language": "ja"
         }
 
     def create_zip(self):
@@ -511,15 +558,19 @@ class Bag2SIP4DConverter:
         try:
             rospy.loginfo(f"Creating SIP4D-ZIP with {len(self.images)} images...")
 
+            # Payload filenames are all derived from entries[].filenamePrefix
+            geojson_name = f"{self.filename_prefix}.geojson"
+            schema_name = f"{self.filename_prefix}_schema.json"
+
             # Create GeoJSON
             geojson = self.create_geojson()
-            geojson_path = os.path.join(self.work_dir, "features.geojson")
+            geojson_path = os.path.join(self.work_dir, geojson_name)
             with open(geojson_path, 'w', encoding='utf-8') as f:
                 json.dump(geojson, f, ensure_ascii=False, indent=2)
 
             # Create schema
             schema = self.create_schema()
-            schema_path = os.path.join(self.work_dir, "features_columns.json")
+            schema_path = os.path.join(self.work_dir, schema_name)
             with open(schema_path, 'w', encoding='utf-8') as f:
                 json.dump(schema, f, ensure_ascii=False, indent=2)
 
@@ -535,8 +586,8 @@ class Bag2SIP4DConverter:
 
             with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
                 zf.write(metadata_path, arcname="sip4d_zip_meta.json")
-                zf.write(geojson_path, arcname="features.geojson")
-                zf.write(schema_path, arcname="features_columns.json")
+                zf.write(geojson_path, arcname=geojson_name)
+                zf.write(schema_path, arcname=schema_name)
 
                 for img_file in sorted(os.listdir(self.files_dir)):
                     img_path = os.path.join(self.files_dir, img_file)
@@ -562,8 +613,11 @@ def main():
     gps_distance_threshold = rospy.get_param('~gps_distance_threshold', 20.0)
     heading_threshold = rospy.get_param('~heading_threshold', 20.0)
     timeout = rospy.get_param('~timeout', 5.0)
+    filename_prefix = rospy.get_param('~filename_prefix', 'features')
+    time_tracking_id = rospy.get_param('~time_tracking_id', None)
 
-    converter = Bag2SIP4DConverter(output_dir, gps_distance_threshold, heading_threshold, timeout)
+    converter = Bag2SIP4DConverter(output_dir, gps_distance_threshold, heading_threshold, timeout,
+                                   filename_prefix, time_tracking_id)
 
     try:
         rospy.spin()
