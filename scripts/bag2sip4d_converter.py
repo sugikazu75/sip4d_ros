@@ -11,8 +11,9 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 import uuid
+import bisect
+import genpy.dynamic
 from sensor_msgs.msg import Image, NavSatFix
-from nav_msgs.msg import Odometry
 from cv_bridge import CvBridge
 import cv2
 import math
@@ -25,8 +26,51 @@ except ImportError:
     PIL_AVAILABLE = False
     rospy.logwarn("PIL not available, EXIF metadata will not be added to images")
 
+def _extract_quaternion(msg):
+    """Pull (x, y, z, w) out of whatever shape an orientation message uses."""
+    # spinal/Imu and friends: a bare float[4] documented as [x, y, z, w]
+    values = getattr(msg, "quaternion", None)
+    if values is not None and len(values) == 4:
+        return tuple(float(v) for v in values)
+
+    # sensor_msgs/Imu: a geometry_msgs/Quaternion
+    orientation = getattr(msg, "orientation", None)
+    if orientation is None:
+        # nav_msgs/Odometry: the quaternion sits under pose.pose
+        pose = getattr(msg, "pose", None)
+        pose = getattr(pose, "pose", pose)
+        orientation = getattr(pose, "orientation", None)
+    if orientation is not None:
+        return (float(orientation.x), float(orientation.y),
+                float(orientation.z), float(orientation.w))
+    return None
+
+
+def _quaternion_to_heading(qx, qy, qz, qw):
+    """Yaw of a quaternion, in degrees clockwise from north"""
+    siny_cosp = 2 * (qw * qz + qx * qy)
+    cosy_cosp = 1 - 2 * (qy * qy + qz * qz)
+    return (math.degrees(math.atan2(siny_cosp, cosy_cosp)) + 90) % 360
+
+
+def _nearest_sample(samples, when):
+    """Nearest sample to `when` in a list of (time, ...) kept in arrival order"""
+    if not samples:
+        return None
+    index = bisect.bisect_left(samples, (when,))
+    best = None
+    for candidate in (index - 1, index):
+        if 0 <= candidate < len(samples):
+            sample = samples[candidate]
+            if best is None or abs(sample[0] - when) < abs(best[0] - when):
+                best = sample
+    return best
+
+
 class Bag2SIP4DConverter:
-    def __init__(self, output_dir="/tmp/sip4d_output", gps_distance_threshold=20.0, heading_threshold=20.0, timeout=5.0):
+    def __init__(self, output_dir="/tmp/sip4d_output", gps_distance_threshold=20.0, heading_threshold=20.0, timeout=5.0,
+                 image_topic="/stereo/right/image_raw", gps_topic="/gps/fix",
+                 orientation_topic="/odom"):
         self.output_dir = output_dir
         self.work_dir = os.path.join(output_dir, "work")
         os.makedirs(self.work_dir, exist_ok=True)
@@ -36,8 +80,13 @@ class Bag2SIP4DConverter:
 
         self.bridge = CvBridge()
         self.images = []
-        self.gps_data = {}
-        self.odom_data = {}
+        # (received_at, lat, lon) and (received_at, heading), appended in
+        # arrival order so they can be searched with bisect.
+        self.gps_samples = []
+        self.orientation_samples = []
+        # Message class for the orientation topic, built on the first message
+        self._orientation_cls = None
+        self._orientation_warned = False
         self.last_gps_position = None
         self.last_heading = None
         self.gps_distance_threshold = gps_distance_threshold  # meters
@@ -54,16 +103,16 @@ class Bag2SIP4DConverter:
         self.max_lat = -90.0
         self.max_lon = -180.0
 
-        # Subscribe to topics
-        rospy.Subscriber("/stereo/right/image_raw", Image, self.image_callback)
-        rospy.Subscriber("/gps/fix", NavSatFix, self.gps_callback)
-        rospy.Subscriber("/odom", Odometry, self.odom_callback)
+        rospy.Subscriber(image_topic, Image, self.image_callback)
+        rospy.Subscriber(gps_topic, NavSatFix, self.gps_callback)
+        rospy.Subscriber(orientation_topic, rospy.AnyMsg, self.orientation_callback)
 
         # Timer for timeout detection
         rospy.Timer(rospy.Duration(1.0), self._timeout_check)
 
         rospy.loginfo("Bag2SIP4DConverter initialized")
         rospy.loginfo(f"Output directory: {output_dir}")
+        rospy.loginfo(f"Topics: image={image_topic} gps={gps_topic} orientation={orientation_topic}")
         rospy.loginfo(f"Sampling threshold: distance {gps_distance_threshold}m OR heading {heading_threshold}°")
         rospy.loginfo(f"Timeout (no data): {timeout} seconds")
 
@@ -197,24 +246,20 @@ class Bag2SIP4DConverter:
                 tz=timezone.utc
             ).isoformat(timespec='milliseconds').replace('+00:00', '+09:00')
 
-            # Get GPS data first to check if we should sample this image
-            if stamp_key in self.gps_data:
-                gps = self.gps_data[stamp_key]
-                lat, lon = float(gps['lat']), float(gps['lon'])
-            else:
-                # Use nearest GPS data. Frames recorded before the first fix
-                # have no position, so drop them instead of placing them at a
-                # fallback coordinate.
-                nearest = self._get_nearest_gps(timestamp_sec)
-                if nearest is None:
-                    rospy.logdebug(
-                        f"Skipping frame {frame_id}: no GPS fix available yet"
-                    )
-                    return
-                lat, lon = float(nearest[0]), float(nearest[1])
+            # Correlate on arrival time rather than on message stamps
+            received_at = self.last_data_time
 
-            # Calculate heading from odometry (if available)
-            heading = self._get_heading_at_time(timestamp_sec, timestamp_nsec)
+            # Frames that arrive before the first fix have no position, so drop
+            # them instead of placing them at a fallback coordinate.
+            gps = _nearest_sample(self.gps_samples, received_at)
+            if gps is None:
+                rospy.logdebug(f"Skipping frame {frame_id}: no GPS fix available yet")
+                return
+            lat, lon = gps[1], gps[2]
+
+            # Heading from the orientation topic, 0 when nothing published yet
+            orientation = _nearest_sample(self.orientation_samples, received_at)
+            heading = orientation[1] if orientation is not None else 0.0
 
             # Check sampling thresholds: distance OR heading
             distance = self._calculate_gps_distance(lat, lon)
@@ -282,76 +327,44 @@ class Bag2SIP4DConverter:
         if lat == 0.0 and lon == 0.0:
             return
 
-        stamp_key = f"{msg.header.stamp.secs}.{msg.header.stamp.nsecs}"
-        self.gps_data[stamp_key] = {
-            'lat': lat,
-            'lon': lon,
-            'alt': msg.altitude
-        }
+        self.gps_samples.append((rospy.get_time(), float(lat), float(lon)))
 
-    def odom_callback(self, msg):
-        """Store odometry data for heading calculation"""
-        stamp = msg.header.stamp.secs + msg.header.stamp.nsecs / 1e9
+    def orientation_callback(self, msg):
+        """Decode an orientation message whose type is unknown at import time.
 
-        # Extract heading from quaternion
-        qx = msg.pose.pose.orientation.x
-        qy = msg.pose.pose.orientation.y
-        qz = msg.pose.pose.orientation.z
-        qw = msg.pose.pose.orientation.w
-
-        # Convert quaternion to yaw (heading)
-        siny_cosp = 2 * (qw * qz + qx * qy)
-        cosy_cosp = 1 - 2 * (qy * qy + qz * qz)
-        yaw = math.atan2(siny_cosp, cosy_cosp)
-
-        # Convert to degrees (0-360), where 0 is North
-        heading = math.degrees(yaw) + 90
-        heading = heading % 360
-
-        self.odom_data[stamp] = {
-            'heading': heading,
-            'x': msg.pose.pose.position.x,
-            'y': msg.pose.pose.position.y
-        }
-
-    def _get_nearest_gps(self, timestamp_sec):
-        """Get nearest GPS data to timestamp, or None when there is no fix.
-
-        Never invent a coordinate here. A made-up position is indistinguishable
-        from a real one downstream, and a single bogus point stretches the
-        spatial bounds far enough to collapse every real marker into one pixel
-        when a viewer fits the map to the data.
+        The publisher ships its own message definition in the connection
+        header, so the class can be generated at runtime. That keeps this node
+        free of a build dependency on the driver package -- spinal/Imu, for
+        instance, lives outside this workspace.
         """
-        if not self.gps_data:
-            return None
+        try:
+            if self._orientation_cls is None:
+                header = msg._connection_header
+                datatype = header['type']
+                self._orientation_cls = genpy.dynamic.generate_dynamic(
+                    datatype, header['message_definition']
+                )[datatype]
+                rospy.loginfo(f"Orientation message type resolved at runtime: {datatype}")
 
-        # Find nearest timestamp in gps_data
-        gps_times = [float(k.split('.')[0]) for k in self.gps_data.keys()]
-        if not gps_times:
-            return None
+            decoded = self._orientation_cls()
+            decoded.deserialize(msg._buff)
 
-        nearest_time = min(gps_times, key=lambda t: abs(t - timestamp_sec))
-        nearest_key = [k for k in self.gps_data.keys()
-                       if float(k.split('.')[0]) == nearest_time][0]
+            quaternion = _extract_quaternion(decoded)
+            if quaternion is None:
+                if not self._orientation_warned:
+                    self._orientation_warned = True
+                    rospy.logwarn(
+                        f"No quaternion found in {self._orientation_cls._type}; "
+                        "heading will stay at 0"
+                    )
+                return
 
-        gps = self.gps_data[nearest_key]
-        return gps['lat'], gps['lon']
+            self.orientation_samples.append(
+                (rospy.get_time(), _quaternion_to_heading(*quaternion))
+            )
 
-    def _get_heading_at_time(self, timestamp_sec, timestamp_nsec):
-        """Get heading from nearest odometry data"""
-        stamp = timestamp_sec + timestamp_nsec / 1e9
-
-        if not self.odom_data:
-            # Return dummy heading based on sequence number
-            return (len(self.images) * 10) % 360
-
-        # Find nearest timestamp
-        odom_times = list(self.odom_data.keys())
-        if not odom_times:
-            return (len(self.images) * 10) % 360
-
-        nearest_time = min(odom_times, key=lambda t: abs(t - stamp))
-        return self.odom_data[nearest_time]['heading']
+        except Exception as e:
+            rospy.logerr(f"Error decoding orientation message: {e}")
 
     def create_geojson(self):
         """Create GeoJSON with image locations and headings"""
@@ -596,8 +609,12 @@ def main():
     gps_distance_threshold = rospy.get_param('~gps_distance_threshold', 20.0)
     heading_threshold = rospy.get_param('~heading_threshold', 20.0)
     timeout = rospy.get_param('~timeout', 5.0)
+    image_topic = rospy.get_param('~image_topic', '/stereo/right/image_raw')
+    gps_topic = rospy.get_param('~gps_topic', '/gps/fix')
+    orientation_topic = rospy.get_param('~orientation_topic', '/odom')
 
-    converter = Bag2SIP4DConverter(output_dir, gps_distance_threshold, heading_threshold, timeout)
+    converter = Bag2SIP4DConverter(output_dir, gps_distance_threshold, heading_threshold, timeout,
+                                   image_topic, gps_topic, orientation_topic)
 
     try:
         rospy.spin()

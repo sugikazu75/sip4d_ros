@@ -5,6 +5,9 @@
   <arg name="rate" default="50.0" doc="Playback rate (1.0 = realtime, 50.0 = 50x speed)" />
   <arg name="gps_distance_threshold" default="20.0" doc="GPS distance threshold in meters (sample when GPS moves this far)" />
   <arg name="heading_threshold" default="20.0" doc="Heading change threshold in degrees (sample when heading changes this much)" />
+  <arg name="image_topic" default="/stereo/right/image_raw" doc="Camera topic to sample frames from" />
+  <arg name="gps_topic" default="/gps/fix" doc="sensor_msgs/NavSatFix topic" />
+  <arg name="orientation_topic" default="/odom" doc="Topic carrying a quaternion; its message type is resolved at runtime, so it need not be built in this workspace" />
 
   <!-- Extract drone images and create SIP4D-ZIP (start first, wait for data) -->
   <node pkg="sip4d_ros" type="bag2sip4d_converter.py" name="bag2sip4d_converter"
@@ -12,6 +15,9 @@
     <param name="output_dir" value="$(arg output_dir)" />
     <param name="gps_distance_threshold" value="$(arg gps_distance_threshold)" />
     <param name="heading_threshold" value="$(arg heading_threshold)" />
+    <param name="image_topic" value="$(arg image_topic)" />
+    <param name="gps_topic" value="$(arg gps_topic)" />
+    <param name="orientation_topic" value="$(arg orientation_topic)" />
   </node>
 
   <!-- Play bag file (respawn=false: exits when bag finishes) -->
