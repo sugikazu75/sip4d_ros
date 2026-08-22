@@ -25,6 +25,21 @@ except ImportError:
     PIL_AVAILABLE = False
     rospy.logwarn("PIL not available, EXIF metadata will not be added to images")
 
+# Map file extension to the attachment type name used in _attachedFiles.filetype
+# (spec: "添付ファイルの種類  PNG, JPEGなど")
+_FILETYPE_BY_EXT = {
+    ".jpg": "JPEG",
+    ".jpeg": "JPEG",
+    ".png": "PNG",
+}
+
+
+def _attachment_filetype(filename):
+    """Return the SIP4D-ZIP _attachedFiles.filetype for a given filename"""
+    ext = os.path.splitext(filename)[1].lower()
+    return _FILETYPE_BY_EXT.get(ext, ext.lstrip(".").upper())
+
+
 class Bag2SIP4DConverter:
     def __init__(self, output_dir="/tmp/sip4d_output", gps_distance_threshold=20.0, heading_threshold=20.0, timeout=5.0):
         self.output_dir = output_dir
@@ -346,7 +361,14 @@ class Bag2SIP4DConverter:
                 "properties": {
                     "filename": img_info['filename'],
                     "heading": float(img_info['heading']),
-                    "timestamp": img_info['timestamp']
+                    "timestamp": img_info['timestamp'],
+                    # Reserved attribute: links the feature to files/ in the ZIP
+                    "_attachedFiles": [
+                        {
+                            "filename": img_info['filename'],
+                            "filetype": _attachment_filetype(img_info['filename'])
+                        }
+                    ]
                 }
             }
             features.append(feature)
@@ -392,41 +414,6 @@ class Bag2SIP4DConverter:
                     "necessary": False,
                     "description": "Image timestamp (ISO8601)",
                     "dataType": "Datetime"
-                },
-                {
-                    "propertyInformation": {
-                        "name": "_attachedFiles",
-                        "label": "添付ファイル",
-                        "unit": ""
-                    },
-                    "show": True,
-                    "necessary": False,
-                    "description": "",
-                    "dataType": "Array",
-                    "elements": [
-                        {
-                            "propertyInformation": {
-                                "name": "filename",
-                                "label": "ファイル名",
-                                "unit": ""
-                            },
-                            "show": False,
-                            "necessary": True,
-                            "description": "",
-                            "dataType": "String"
-                        },
-                        {
-                            "propertyInformation": {
-                                "name": "filetype",
-                                "label": "ファイルタイプ",
-                                "unit": ""
-                            },
-                            "show": False,
-                            "necessary": True,
-                            "description": "",
-                            "dataType": "String"
-                        }
-                    ]
                 }
             ]
 
