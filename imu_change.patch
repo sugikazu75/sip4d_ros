@@ -1,0 +1,55 @@
+diff --git a/scripts/bag2sip4d_converter.py b/scripts/bag2sip4d_converter.py
+index 3631b75..f6a1137 100755
+--- a/scripts/bag2sip4d_converter.py
++++ b/scripts/bag2sip4d_converter.py
+@@ -11,6 +11,7 @@ import zipfile
+ from datetime import datetime, timezone
+ from pathlib import Path
+ import uuid
++from spinal.msg import Imu
+ from sensor_msgs.msg import Image, NavSatFix
+ from nav_msgs.msg import Odometry
+ from cv_bridge import CvBridge
+@@ -55,7 +56,9 @@ class Bag2SIP4DConverter:
+         self.max_lon = -180.0
+ 
+         # Subscribe to topics
+-        rospy.Subscriber("/stereo/right/image_raw", Image, self.image_callback)
++        # rospy.Subscriber("/stereo/right/image_raw", Image, self.image_callback)
++        rospy.Subscriber("/camera/color/image_raw", Image, self.image_callback)
++        rospy.Subscriber("/imu", Imu, self.imu_callback)
+         rospy.Subscriber("/gps/fix", NavSatFix, self.gps_callback)
+         rospy.Subscriber("/odom", Odometry, self.odom_callback)
+ 
+@@ -314,6 +317,31 @@ class Bag2SIP4DConverter:
+             'y': msg.pose.pose.position.y
+         }
+ 
++    def imu_callback(self, msg):
++        """Store odometry data for heading calculation"""
++        stamp = msg.stamp.secs + msg.stamp.nsecs / 1e9
++
++        # Extract heading from quaternion
++        qx = msg.quaternion[0]
++        qy = msg.quaternion[1]
++        qz = msg.quaternion[2]
++        qw = msg.quaternion[3]
++
++        # Convert quaternion to yaw (heading)
++        siny_cosp = 2 * (qw * qz + qx * qy)
++        cosy_cosp = 1 - 2 * (qy * qy + qz * qz)
++        yaw = math.atan2(siny_cosp, cosy_cosp)
++
++        # Convert to degrees (0-360), where 0 is North
++        heading = math.degrees(yaw) + 90
++        heading = heading % 360
++
++        self.odom_data[stamp] = {
++            'heading': heading
++        }
++
++
++
+     def _get_nearest_gps(self, timestamp_sec):
+         """Get nearest GPS data to timestamp, or None when there is no fix.
+ 
